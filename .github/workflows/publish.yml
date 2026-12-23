@@ -4,7 +4,6 @@ on:
   pull_request:
   push:
     branches: ['**']
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
   contents: read
@@ -37,8 +36,10 @@ jobs:
 
   publish:
     needs: test
-    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # Two releases at once would pick the same version.
+    concurrency: publish
     permissions:
       contents: read
       id-token: write
@@ -50,13 +51,12 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-      - name: Check release tag
-        run: |
-          expected="v$(node -p "require('./package.json').version")"
-          if [[ "$GITHUB_REF_NAME" != "$expected" ]]; then
-            echo "::error::Expected tag $expected, got $GITHUB_REF_NAME"
-            exit 1
-          fi
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
+      - name: Set the version after the latest one on npm
+        run: |
+          latest=$(npm view "$(node -p "require('./package.json').name")" version)
+          IFS=. read -r major minor patch <<< "$latest"
+          npm pkg set version="$major.$minor.$((patch + 1))"
+          echo "$latest -> $(node -p "require('./package.json').version")"
       - run: npm publish --access public

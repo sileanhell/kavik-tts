@@ -1,6 +1,5 @@
 {
   "name": "kavik-tts",
-  "version": "0.1.1",
   "files": [
     "dist/*.js",
     "dist/*.d.ts",
