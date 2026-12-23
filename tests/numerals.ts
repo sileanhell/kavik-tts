@@ -15,6 +15,14 @@ describe("Russian numerals", () => {
     expect(cardinal(0)).toBe("ноль");
   });
 
+  test("every component of a cardinal is declined", () => {
+    expect(cardinal(2_341, "f", "gen")).toBe("двух тысяч трёхсот сорока одной");
+    expect(cardinal(1_582, "m", "ins")).toBe("тысячей пятьюстами восемьюдесятью двумя");
+    expect(cardinal(21_000, "m", "acc")).toBe("двадцать одну тысячу");
+    expect(cardinal(190, "m", "dat")).toBe("ста девяноста");
+    expect(cardinal(300, "m", "pre")).toBe("трёхстах");
+  });
+
   test("codes preserve leading zeros and digits beyond safe integer precision", () => {
     expect(readDigits("007")).toBe("ноль ноль семь");
     expect(readDigits("98765432109876543")).toBe(

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "#test";
-import { selectUnits } from "../src/unit-selection.ts";
-import { contextL, contextR, loadVoice, spectralDistance } from "../src/voice-data.ts";
+import { normalizeText, pronouncePhrase } from "../src/index.ts";
+import { selectUnits, type SpokenPhrase } from "../src/unit-selection.ts";
+import { loadVoice } from "../src/voice-data.ts";
 
 const voice = await loadVoice();
 
@@ -13,40 +14,37 @@ function expectPath(path: number[], diphones: string[]) {
   });
 }
 
+async function speak(text: string): Promise<SpokenPhrase[]> {
+  const phrases = await normalizeText(text, voice.lexicon);
+  return Promise.all(phrases.map(async ({ words, end }) => ({ words: await pronouncePhrase(words, voice.vocabulary), spelled: words, end })));
+}
+
 describe("unit selection", () => {
-  test("да uses uninterrupted takes with a higher vowel for a yes/no question", async () => {
-    const words = [{ phones: ["d", "a"], stress: 1 }];
-    const statement = await selectUnits(voice, words, ["да"], "period");
-    const question = await selectUnits(voice, words, ["да"], "question");
-    for (const path of [statement, question]) {
-      expectPath(path, ["pau-d", "d-a", "a-pau"]);
-      const [first, middle, last] = path;
-      expect(path).toEqual([first, first + 1, first + 2]);
-      // Adjacent pitch marks can differ by one sample at the join.
-      for (const unit of [first, middle]) {
-        const end = voice.start[unit] + voice.length[unit];
-        expect(Math.abs(voice.start[unit + 1] - end)).toBeLessThanOrEqual(1);
-      }
-      expect(voice.phoneNames[contextL(voice, middle)]).toBe("pau");
-      expect(voice.phoneNames[contextR(voice, middle)]).toBe("pau");
-      expect(voice.stressL[last]).toBe(1);
-      expect(voice.f0[last]).toBeGreaterThan(0);
-    }
-    expect(voice.f0[question[2]]).toBeGreaterThan(voice.f0[statement[2]]);
+  // Recordings heard in the original engine: rendered from its own data they match its output sample by sample.
+  test.each([
+    ["Пися в попе.", [231502, 231503, 549984, 459371, 459372, 40623, 213208, 213209, 213530, 213531]],
+    ["Как дела?", [451491, 451492, 451493, 28970, 59753, 59754, 59755, 59756]],
+    ["Мама, мама.", [230792, 249504, 249505, 249506, 249507, 230792, 105957, 105958, 105959, 105960]],
+    ["Ты идёшь или остаёшься?", [305243, 305244, 305245, 305246, 305247, 305248, 305249, 305250, 56649, 56650, 512520, 229428, 229429, 229430, 229431, 229432, 229433, 105928, 105929]],
+  ] as [string, number[]][])("picks the original recordings for %s", async (text, units) => {
+    expect((await selectUnits(voice, await speak(text))).units).toEqual(units);
   });
 
-  test("a new phrase preserves the diphone across the word boundary", async () => {
-    const words = [{ phones: ["m", "a", "m", "ax"], stress: 1 }, { phones: ["d", "a"], stress: 1 }];
-    const path = await selectUnits(voice, words, ["мама", "да"], "exclamation");
-    expectPath(path, ["pau-m", "m-a", "a-m", "m-ax", "ax-d", "d-a", "a-pau"]);
-    const [a, b] = path;
-    expect(spectralDistance(voice, a, a)).toBe(0);
-    expect(spectralDistance(voice, a, b)).toBeGreaterThan(0);
-    expect(spectralDistance(voice, a, b)).toBe(spectralDistance(voice, b, a));
+  test("a yes/no question ends higher than the same statement, a question word does not", async () => {
+    const lastPitch = async (text: string) => {
+      const { units } = await selectUnits(voice, await speak(text));
+      return voice.f0[units.findLast(u => voice.f0[u] > 0)!];
+    };
+    expect(await lastPitch("Да?")).toBeGreaterThan(await lastPitch("Да."));
+    expect((await selectUnits(voice, await speak("Кто там?"))).units).toEqual((await selectUnits(voice, await speak("Кто там."))).units);
+  });
+
+  test("every pause has a length on both sides", async () => {
+    expect((await selectUnits(voice, await speak("Мама, мама."))).pauses).toHaveLength(4);
   });
 
   test("an unavailable voiced ending falls back to its voiceless counterpart", async () => {
-    const path = await selectUnits(voice, [{ phones: ["a", "zh"], stress: 0 }], ["аж"], "period");
-    expectPath(path, ["pau-a", "a-zh", "sh-pau"]);
+    const { units } = await selectUnits(voice, [{ words: [{ phones: ["a", "zh"], stress: 0 }], spelled: ["аж"], end: "period" }]);
+    expectPath(units, ["pau-a", "a-zh", "sh-pau"]);
   });
 });

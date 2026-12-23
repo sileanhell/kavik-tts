@@ -1,10 +1,11 @@
 import { pronouncePhrase } from "./pronunciation.ts";
-import { selectUnits } from "./unit-selection.ts";
-import { normalizeText, type PhraseEnd } from "./text-normalization.ts";
+import { selectUnits, type SpokenPhrase } from "./unit-selection.ts";
+import { normalizeText, type TextPhrase } from "./text-normalization.ts";
 import { loadVoice, type VoiceData } from "./voice-data.ts";
 import { nativeStream, shouldYield, yieldTurn } from "./runtime.ts";
 import { stretch } from "./time-stretch.ts";
-import { SpeechReader, type SpeechOptions, type Section } from "./ssml.ts";
+import { SpeechReader, type Prosody, type SpeechOptions, type Section, type Span } from "./ssml.ts";
+import { renderUtterance } from "./pitch-marks.ts";
 
 /** Signed 16-bit mono PCM with the sample rate in Hz. */
 export interface Pcm {
@@ -15,130 +16,13 @@ export interface Pcm {
 export interface SynthesizeOptions extends SpeechOptions {
   /** Directory containing the voice index and Opus files (default: <package>/data). */
   dataDir?: string;
-  /** Output peak (default 28000). */
+  /** Normalize to this peak when specified. Otherwise preserve the recording level. */
   peak?: number;
 }
 
-/** Silence after a phrase, in seconds, on top of the recorded edges. */
-const PAUSES: Record<PhraseEnd, number> = { pause: 0.16, period: 0.42, question: 0.42, exclamation: 0.42 };
-/** Level that separates speech from the recorded background, 16-bit RMS. */
-const SILENCE = 70;
-const FRAME = 110;
-const MAX_LAG = 40;
-const MAX_GAIN = 1.5;
-
-/** A stretch of the corpus played without cuts: samples [start, end). */
-interface Run {
-  start: number;
-  end: number;
-  /** Pitch periods available for the crossfade on each side. */
-  head: number;
-  tail: number;
-}
-
-function toRuns(v: VoiceData, units: number[]): Run[] {
-  const runs: Run[] = [];
-  let previous = -2;
-  for (const u of units) {
-    const end = v.start[u] + v.length[u];
-    if (u === previous + 1) {
-      const run = runs[runs.length - 1];
-      run.end = end;
-      run.tail = v.tail[u];
-    } else runs.push({ start: v.start[u], end, head: v.period[u] || 147, tail: v.tail[u] });
-    previous = u;
-  }
-  return runs;
-}
-
-function rms(x: Int16Array, from: number, to: number): number {
-  let sum = 0;
-  for (let i = from; i < to; i++) sum += x[i] * x[i];
-  return Math.sqrt(sum / Math.max(1, to - from));
-}
-
-/** Drops the recorded pause beside speech: scans from the speech side until 60 ms of silence. */
-async function trimPauses(v: VoiceData, units: number[], runs: Run[]): Promise<void> {
-  const quiet = Math.ceil((0.06 * v.rate) / FRAME);
-  const first = units[0], last = units[units.length - 1];
-  const scan = (audio: Int16Array, backwards: boolean): number => {
-    const frames = Math.floor(audio.length / FRAME);
-    let silent = 0;
-    for (let f = 0; f < frames; f++) {
-      const at = backwards ? audio.length - (f + 1) * FRAME : f * FRAME;
-      silent = rms(audio, at, at + FRAME) < SILENCE ? silent + 1 : 0;
-      if (silent === quiet) return (f + 1) * FRAME;
-    }
-    return audio.length;
-  };
-  runs[0].start += v.length[first] - scan(await v.corpus(v.start[first], v.length[first]), true);
-  const run = runs[runs.length - 1];
-  run.end += scan(await v.corpus(v.start[last], v.length[last]), false) - v.length[last];
-}
-
-/** Shift of `b` that best lines its waveform up with `a`; both are centred on the join. */
-function bestLag(a: Int16Array, b: Int16Array, half: number): number {
-  let best = 0, bestScore = -Infinity;
-  const width = 2 * half;
-  let bb = 1;
-  for (let i = 0; i < width; i++) bb += b[i] * b[i];
-  for (let lag = -MAX_LAG; lag <= MAX_LAG; lag++) {
-    const start = MAX_LAG + lag;
-    if (start) bb += b[start + width - 1] ** 2 - b[start - 1] ** 2;
-    let ab = 0;
-    for (let i = 0; i < width; i++) {
-      ab += a[i] * b[start + i];
-    }
-    const score = ab / Math.sqrt(bb);
-    if (score > bestScore) [best, bestScore] = [lag, score];
-  }
-  return best;
-}
-
-async function renderPhrase(v: VoiceData, units: number[], runs: Run[]): Promise<Float32Array> {
-  await trimPauses(v, units, runs);
-  // halves[k]: half the crossfade between runs k-1 and k, one pitch period where the runs are long enough.
-  const halves = [0], levels: number[] = [];
-  for (let k = 1; k < runs.length; k++) {
-    if (shouldYield()) await yieldTurn();
-    const a = runs[k - 1], b = runs[k];
-    const half = Math.max(1, Math.min(a.tail, b.head, (a.end - a.start) >> 1, ((b.end - b.start) >> 1) - MAX_LAG));
-    const left = await v.corpus(a.end - half, 2 * half);
-    const right = await v.corpus(b.start - half - MAX_LAG, 2 * (half + MAX_LAG));
-    const lag = bestLag(left, right, half);
-    b.start += lag;
-    halves.push(half);
-    const ratio = (rms(left, 0, left.length) + 1) / (rms(right, MAX_LAG + lag, MAX_LAG + lag + 2 * half) + 1);
-    levels.push(Math.min(MAX_GAIN, Math.max(1 / MAX_GAIN, Math.sqrt(ratio))));
-  }
-  halves.push(0);
-
-  const out = new Float32Array(runs.reduce((n, r) => n + r.end - r.start, 0));
-  let at = 0;
-  for (const [k, run] of runs.entries()) {
-    if (shouldYield()) await yieldTurn();
-    const length = run.end - run.start, fadeIn = halves[k], fadeOut = halves[k + 1];
-    const audio = await v.corpus(run.start - fadeIn, fadeIn + length + fadeOut);
-    // Neighbours meet halfway in level; the correction glides across the run.
-    const gainIn = Math.log(k ? levels[k - 1] : 1), gainOut = Math.log(k < runs.length - 1 ? 1 / levels[k] : 1);
-    for (let i = 0; i < audio.length; i++) {
-      const t = i - fadeIn;
-      let w = 1;
-      if (t < fadeIn) w = 0.5 - 0.5 * Math.cos((Math.PI * (i + 0.5)) / (2 * fadeIn));
-      const left = length + fadeOut - t;
-      if (left <= 2 * fadeOut) w *= 0.5 - 0.5 * Math.cos((Math.PI * (left - 0.5)) / (2 * fadeOut));
-      const pos = Math.min(1, Math.max(0, t / length));
-      out[at + t] += audio[i] * w * Math.exp(gainIn + (gainOut - gainIn) * pos);
-    }
-    at += length;
-  }
-  const edge = Math.min(FRAME * 2, out.length >> 1);
-  for (let i = 0; i < edge; i++) {
-    out[i] *= i / edge;
-    out[out.length - 1 - i] *= i / edge;
-  }
-  return out;
-}
+/** Silence after a sentence and after a comma that ends a section, in seconds, on top of the recorded edges. */
+const SENTENCE_GAP = 0.29996;
+const CLAUSE_GAP = 0.1;
 
 interface Part {
   audio: Float32Array;
@@ -152,8 +36,43 @@ const rendered = new WeakMap<VoiceData, Map<string, { audio: Float32Array; peak:
 const MAX_CACHED_SAMPLES = 22050 * 5;
 const MAX_PHRASES = 32;
 
+const sameProsody = (a: Prosody, b: Prosody) =>
+  a.pitch === b.pitch && a.speed === b.speed && a.intonation === b.intonation && a.volume === b.volume;
+
+/** Prosody of every word. The sentence is normalized as a whole, so a word is found by how many words the text before a tag has. */
+async function wordProsody(voice: VoiceData, spans: Span[], count: number): Promise<Prosody[]> {
+  const base = spans[0].settings, words = new Array<Prosody>(count).fill(base);
+  if (spans.every(({ settings }) => sameProsody(settings, base))) return words;
+  let before = "", current = base;
+  for (const { text, settings } of spans) {
+    if (settings !== current && text.trim()) {
+      let at = 0;
+      for (const phrase of await normalizeText(before, voice.lexicon)) at += phrase.words.length;
+      // A word marked in part is marked as a whole.
+      if (settings !== base && /\p{L}$/u.test(before) && /^\p{Ll}/u.test(text)) at--;
+      words.fill(settings, at);
+      current = settings;
+    }
+    before += text;
+  }
+  return words;
+}
+
+/** Scale every word, sliding from one level to the next. */
+function applyVolume(audio: Float32Array, starts: number[], gains: number[], rate: number): void {
+  if (gains.every(gain => gain === 1)) return;
+  const ramp = Math.round(rate * 0.01);
+  let gain = gains[0], word = 0;
+  for (let i = 0; i < audio.length; i++) {
+    while (word + 1 < starts.length && starts[word + 1] <= i) word++;
+    const step = gains[word] - gain;
+    gain = Math.abs(step) < 1 / ramp ? gains[word] : gain + Math.sign(step) / ramp;
+    audio[i] *= gain;
+  }
+}
+
 /** Explicit breaks replace pending punctuation gaps and also work at either edge. */
-async function* renderSections(voice: VoiceData, sections: Iterable<Section>, state: { gap: number }, stream: boolean): AsyncGenerator<Part> {
+async function* renderSections(voice: VoiceData, sections: Iterable<Section>, state: { gap: number }): AsyncGenerator<Part> {
   let cache = rendered.get(voice);
   if (!cache) rendered.set(voice, cache = new Map());
   for (const section of sections) {
@@ -162,38 +81,56 @@ async function* renderSections(voice: VoiceData, sections: Iterable<Section>, st
       yield { audio: new Float32Array(0), gap: Math.round(section.silence * voice.rate / 1000), volume: 1, peak: 0 };
       continue;
     }
-    const { text, settings, cut } = section;
-    const phrases = await normalizeText(text, voice.lexicon);
-    for (const [index, phrase] of phrases.entries()) {
-      const last = index === phrases.length - 1;
-      const size = stream ? 14 : phrase.words.length;
-      for (let i = 0; i < phrase.words.length; i += size) {
-        const split = i + size < phrase.words.length;
-        const end = split || (last && (cut || /[,;:]\s*$/.test(text))) ? "pause" : phrase.end;
-        const words = i === 0 && !split ? phrase.words : phrase.words.slice(i, i + size);
-        const key = JSON.stringify([end, settings.pitch, settings.intonation, settings.speed, words]);
-        let sound = cache.get(key);
-        if (sound) {
-          cache.delete(key);
-          cache.set(key, sound);
-        } else {
-          const units = await selectUnits(voice, await pronouncePhrase(words, voice.vocabulary), words, end, settings);
-          const raw = await renderPhrase(voice, units, toRuns(voice, units));
-          const audio = await stretch(raw, settings.speed, voice.rate);
-          let peak = 0;
-          for (let j = 0; j < audio.length; j++) {
-            if (!(j & 65535) && shouldYield()) await yieldTurn();
-            peak = Math.max(peak, Math.abs(audio[j]));
-          }
-          sound = { audio, peak };
-          if (audio.length <= MAX_CACHED_SAMPLES && key.length <= 1024) {
-            cache.set(key, sound);
-            if (cache.size > MAX_PHRASES) cache.delete(cache.keys().next().value!);
-          }
+    const { spans, cut } = section;
+    const text = spans.map(span => span.text).join("");
+    const utterances: TextPhrase[][] = [[]];
+    const normalized = await normalizeText(text, voice.lexicon);
+    const prosody = await wordProsody(voice, spans, normalized.reduce((sum, { words }) => sum + words.length, 0));
+    let first = 0;
+    for (const phrase of normalized) {
+      utterances[utterances.length - 1].push(phrase);
+      if (phrase.end !== "pause") utterances.push([]);
+    }
+    if (!utterances[utterances.length - 1].length) utterances.pop();
+    for (const [index, phrases] of utterances.entries()) {
+      const open = index === utterances.length - 1 && (cut || /[,;:]\s*$/.test(text));
+      const final = phrases[phrases.length - 1];
+      if (open) final.end = "pause";
+      else if (final.end === "exclamation") final.end = "period";
+      const styles = prosody.slice(first, first += phrases.reduce((sum, { words }) => sum + words.length, 0));
+      const volume = Math.max(...styles.map(style => style.volume));
+      const gains = styles.map(style => volume ? style.volume / volume : 1);
+      const uniform = styles.every(style => sameProsody(style, styles[0]));
+      const key = JSON.stringify([phrases, (uniform ? styles.slice(0, 1) : styles).map((style, i) => [style.pitch, style.intonation, style.speed, gains[i]])]);
+      let sound = cache.get(key);
+      if (sound) {
+        cache.delete(key);
+        cache.set(key, sound);
+      } else {
+        const spoken: SpokenPhrase[] = [];
+        let word = 0;
+        for (const { words, end } of phrases) {
+          spoken.push({ words: await pronouncePhrase(words, voice.vocabulary), spelled: words, end, styles: styles.slice(word, word += words.length) });
         }
-        yield { ...sound, volume: settings.volume, gap: state.gap };
-        state.gap = split || (last && !/[.!?…,;:\n]\s*$/.test(text)) ? 0 : Math.round(PAUSES[end] * voice.rate);
+        const raw = await renderUtterance(voice, await selectUnits(voice, spoken));
+        applyVolume(raw.audio, raw.words, gains, voice.rate);
+        const tempo = uniform ? [{ end: raw.audio.length, speed: styles[0].speed }]
+          : styles.map(({ speed }, i) => ({ end: raw.words[i + 1] ?? raw.audio.length, speed }));
+        const audio = await stretch(raw.audio, tempo, voice.rate);
+        let peak = 0;
+        for (let j = 0; j < audio.length; j++) {
+          if (!(j & 65535) && shouldYield()) await yieldTurn();
+          peak = Math.max(peak, Math.abs(audio[j]));
+        }
+        sound = { audio, peak };
+        if (audio.length <= MAX_CACHED_SAMPLES && key.length <= 1024) {
+          cache.set(key, sound);
+          if (cache.size > MAX_PHRASES) cache.delete(cache.keys().next().value!);
+        }
       }
+      yield { ...sound, volume, gap: state.gap };
+      const more = index < utterances.length - 1 || /[.!?…,;:\n]\s*$/.test(text);
+      state.gap = more ? Math.trunc((open ? CLAUSE_GAP : SENTENCE_GAP) * voice.rate) : 0;
     }
   }
 }
@@ -209,10 +146,10 @@ async function* pcmBlocks(input: string | AsyncIterable<string>, options: Synthe
   const block = Math.round(rate * 0.02);
   const reader = new SpeechReader(options);
   const state = { gap: 0 };
-  const target = Math.max(0, Math.min(32767, options.peak ?? 28000));
   async function* feed(piece: string, final: boolean) {
     const sections = reader.feed(piece, final, true);
-    for await (const { audio, peak, volume, gap } of renderSections(voice, sections, state, true)) {
+    for await (const { audio, peak, volume, gap } of renderSections(voice, sections, state)) {
+      const target = Math.max(0, Math.min(32767, options.peak ?? peak));
       const gain = peak ? Math.min(32767, target * volume) / peak : 0;
       for (let offset = -gap; offset < audio.length; offset += block) {
         if (shouldYield()) await yieldTurn();
@@ -239,8 +176,8 @@ export async function textToDiphones(text: string, voice?: VoiceData): Promise<s
   const v = voice ?? await loadVoice();
   const result: string[] = [];
   for (const section of new SpeechReader({}).feed(text, true)) {
-    if (!("text" in section)) continue;
-    for (const phrase of await normalizeText(section.text, v.lexicon)) {
+    if ("silence" in section) continue;
+    for (const phrase of await normalizeText(section.spans.map(span => span.text).join(""), v.lexicon)) {
       let last = "pau";
       for (const word of await pronouncePhrase(phrase.words, v.vocabulary)) {
         for (const phone of word.phones) {
@@ -259,13 +196,13 @@ export async function synthesize(text: string, options: SynthesizeOptions = {}):
   const sections = new SpeechReader(options).feed(text, true);
   const parts: Part[] = [];
   let total = 0, peak = 0, weightedPeak = 0;
-  for await (const part of renderSections(voice, sections, { gap: 0 }, false)) {
+  for await (const part of renderSections(voice, sections, { gap: 0 })) {
     parts.push(part);
     total += part.gap + part.audio.length;
     peak = Math.max(peak, part.peak);
     weightedPeak = Math.max(weightedPeak, part.peak * part.volume);
   }
-  const target = Math.max(0, Math.min(32767, options.peak ?? 28000));
+  const target = Math.max(0, Math.min(32767, options.peak ?? peak));
   const gain = weightedPeak ? Math.min(target / peak, 32767 / weightedPeak) : 0;
   const samples = new Int16Array(total);
   let at = 0;

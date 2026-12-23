@@ -1,5 +1,6 @@
 import { applyLexiconRules, type LexiconRule } from "./lexicon.ts";
-import { cardinal, ordinal, parseRoman, plural, readDigits, type Gender } from "./numerals.ts";
+import { readNumbers } from "./number-reading.ts";
+import { ordinal, parseRoman, readDigits } from "./numerals.ts";
 import { shouldYield, yieldTurn } from "./runtime.ts";
 
 /** How the phrase ends; "pause" is an inner break, the rest close a sentence. */
@@ -12,8 +13,6 @@ export interface TextPhrase {
 /** Marks the following vowel as stressed. Private use, so neither the lexicon nor \p{P} touches it. */
 export const STRESS = "\uE000";
 
-const MONTH_NAMES = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split(" ");
-const MONTH = `(?:${MONTH_NAMES.join("|")})`;
 const PERIOD_ENDINGS: Record<string, string> = {
   "": "ый", а: "ого", у: "ом", е: "ом", ом: "ым", ы: "ые", и: "ые", ов: "ых", ам: "ым", ами: "ыми", ах: "ых",
 };
@@ -21,91 +20,30 @@ const SUFFIX_ENDINGS: Record<string, string> = {
   й: "ый", ый: "ый", ой: "ый", я: "ая", ая: "ая", е: "ые", ое: "ое", ые: "ые", го: "ого", ого: "ого", му: "ому", ому: "ому",
   м: "ом", ом: "ом", ым: "ым", х: "ых", ых: "ых", ю: "ую", ую: "ую", ми: "ыми", ыми: "ыми",
 };
-const CURRENCY: Record<string, { forms: [string, string, string]; gender: Gender }> = {
-  RUR: { forms: ["рубль", "рубля", "рублей"], gender: "m" },
-  USD: { forms: ["доллар", "доллара", "долларов"], gender: "m" },
-  EUR: { forms: ["евро", "евро", "евро"], gender: "m" },
-  GBP: { forms: ["фунт", "фунта", "фунтов"], gender: "m" },
-  UAH: { forms: ["гривна", "гривны", "гривен"], gender: "f" },
-};
-const CURRENCY_ALIAS: Record<string, string> = { RUB: "RUR", "₽": "RUR", $: "USD", "€": "EUR", "£": "GBP" };
-const FRACTIONS: [string, string][] = [["десятая", "десятых"], ["сотая", "сотых"], ["тысячная", "тысячных"]];
-const MEASURES: Record<string, [string, string, string]> = {
-  г: ["грамм", "грамма", "граммов"], кг: ["килограмм", "килограмма", "килограммов"],
-  м: ["метр", "метра", "метров"], см: ["сантиметр", "сантиметра", "сантиметров"],
-  мм: ["миллиметр", "миллиметра", "миллиметров"], км: ["километр", "километра", "километров"],
-  л: ["литр", "литра", "литров"], deg: ["градус", "градуса", "градусов"],
-};
 
-function expandDecimal(whole: string, fraction: string): string {
-  const scale = FRACTIONS[fraction.length - 1];
-  if (!scale) return `${readDigits(whole)} запятая ${readDigits(fraction)}`;
-  const w = Number(whole), f = Number(fraction);
-  const one = (n: number) => plural(n, ["1", "", ""]) === "1";
-  return `${cardinal(w, "f")} ${one(w) ? "целая" : "целых"} ${cardinal(f, "f")} ${scale[one(f) ? 0 : 1]}`;
-}
-
-/** Gender of the noun counted by a number ending in 1 or 2, guessed from the form the number governs. */
-function countedGender(n: number, noun: string | undefined): Gender {
-  const u = n % 10;
-  if (!noun || (u !== 1 && u !== 2) || Math.floor(n / 10) % 10 === 1) return "m";
-  if (u === 2) return /[иы]$/i.test(noun) ? "f" : "m";
-  return /[ая]$/i.test(noun) ? "f" : /[ое]$/i.test(noun) ? "n" : "m";
-}
-
+/** Numbers that readNumbers() left as digits: codes, phones, centuries and what the voice's own rules marked. */
 function expandNumbers(text: string): string {
-  const number = "(\\d+)";
+  const number = "(?<!\\d)(\\d+)";
   const end = "(?![\\p{L}\\d])";
   return text
     .replace(/<break\s*\/>/g, ",")
-    .replace(/<say-as interpret-as='date' format='y'>(\d{4}) (\d{4}) (?:гг?\.|годы)<\/say-as>/g,
-      (_, a, b) => `${ordinal(Number(a), "ый")} — ${ordinal(Number(b), "ый")} годы`)
     .replace(/<say-as interpret-as='cardinal'>([^<]*)<\/say-as>/g, (_, body: string) =>
       body.replace(/[ivxlcdm]+/gi, x => String(parseRoman(x.toUpperCase()))))
     .replace(/<say-as interpret-as='ordinal'>([^<]*)<\/say-as>/g, (_, body: string) =>
       body.replace(/(?<![\p{L}\d])(?:[IVXLCDM]+|\d+)(?![\p{L}\d-])/gu, (x) => `${/\d/.test(x) ? x : parseRoman(x)}-й`))
-    .replace(/(^|\s)(во?\s+)?(<speak>)?<say-as interpret-as='date' format='y'>(\d+)<\/say-as>/gi, (_, lead: string, prep = "", _s, year) =>
-      `${lead}${prep}${year} ${prep ? "году" : "года"}`)
-    .replace(/<say-as interpret-as='unit'>([+-]?)(\d+)([.,]\d+)?([^\d<][^<]*)<\/say-as>/g,
-      (_, sign, whole, fraction = "", unit: string) => {
-        const suffix = unit === "км/ч" ? " в час" : unit === "degC" ? " Цельсия" : "";
-        const forms = MEASURES[unit === "км/ч" ? "км" : unit === "degC" ? "deg" : unit];
-        const name = forms ? (fraction ? forms[1] : plural(Number(whole), forms)) : unit;
-        return `${sign}${whole}${fraction} ${name}${suffix}`;
-      })
     .replace(/<[^>]*>/g, "")
     .replace(/__\w*?__|__/gu, " ")
     .replace(/№\s*/g, " номер ")
-    // "век" and "год" decide the case of the ordinal before them.
+    // "век" decides the case of the ordinal before it.
     .replace(new RegExp(`${number}(?:-й)?\\s+(век|столети)(\\p{L}*)`, "giu"), (_, n, noun: string, tail: string) => {
       const neuter: Record<string, string> = { е: "ое", я: "ого", и: "ом", ю: "ому", ем: "ым" };
       const ending = noun.toLowerCase() === "век" ? (tail === "у" ? "ому" : PERIOD_ENDINGS[tail]) : neuter[tail];
       return `${ordinal(Number(n), ending ?? "ый")} ${noun}${tail}`;
     })
-    .replace(new RegExp(`(?<!\\d)([12]\\d{3})(?:-й)?\\s+год(а|у|ом|ы|ов|ам|ами|ах)?(?!\\p{L})`, "giu"), (_, n, tail = "") =>
-      `${ordinal(Number(n), PERIOD_ENDINGS[tail.toLowerCase()])} год${tail}`)
-    .replace(new RegExp(`(?<!\\d)(\\d{1,2})[\\s-]+(${MONTH})(?:[\\s-]+([12]\\d{3})${end}(?!\\s+год))?`, "giu"), (_, day, month: string, year) =>
-      `${ordinal(Number(day), "ого")} ${month}${year ? ` ${ordinal(Number(year), "ого")} года` : ""}`)
     .replace(new RegExp(`${number}-(${Object.keys(SUFFIX_ENDINGS).sort((a, b) => b.length - a.length).join("|")})${end}`, "giu"), (_, n, suffix: string) =>
       ordinal(Number(n), SUFFIX_ENDINGS[suffix.toLowerCase()]))
-    .replace(new RegExp(`([$€£₽])\\s*(\\d+(?:[.,]\\d+)?)`, "g"), "$2 $1")
-    .replace(new RegExp(`(\\d+)(?:[.,](\\d+))?((?:\\s*(?:тысяч|тыс|миллион|млн|миллиард|млрд)\\p{L}*\\.?)?)\\s*([$€£₽]|(?:RUR|RUB|USD|EUR|GBP|UAH)${end})`, "gu"),
-      (_, whole, fraction, scale: string, code: string) => {
-        const { forms, gender } = CURRENCY[CURRENCY_ALIAS[code] ?? code];
-        if (fraction) return `${whole},${fraction}${scale} ${scale ? forms[2] : forms[1]} `;
-        return scale ? `${whole}${scale} ${forms[2]} ` : `${readDigits(whole, gender)} ${plural(Number(whole), forms)} `;
-      })
-    .replace(/(\d+)((?:[.,]\d+)?)\s*%/g, (_, whole, fraction) =>
-      `${whole}${fraction} ${fraction ? "процента" : plural(Number(whole), ["процент", "процента", "процентов"])}`)
-    .replace(/(\d+(?:[.,]\d+)?)\s*(тыс|млн|млрд)(?![\p{L}])\.?/gu, (_, n: string, scale: string) => {
-      const forms = { тыс: ["тысяча", "тысячи", "тысяч"], млн: ["миллион", "миллиона", "миллионов"], млрд: ["миллиард", "миллиарда", "миллиардов"] }[scale] as [string, string, string];
-      return `${n} ${/[.,]/.test(n) ? forms[1] : plural(Number(n), forms)}`;
-    })
-    .replace(/(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)/g, (_, h, m: string) => ` ${cardinal(Number(h))} ${m === "00" ? "ноль ноль" : readDigits(m)} `)
-    .replace(/(^|[\s(])[-−–](?=\d)/g, "$1минус ")
-    .replace(/(?<![\d.,])(\d+)[.,](\d+)(?![.,]?\d)/g, (_, whole, fraction) => expandDecimal(whole, fraction))
-    .replace(/(\d+)(?:(\s+)(\p{L}+))?/gu, (_, digits: string, gap = "", noun?: string) =>
-      ` ${readDigits(digits, countedGender(Number(digits), noun))} ${gap}${noun ?? ""}`)
+    .replace(/(?<=\d)([.,])(?=\d)/g, (_, mark) => mark === "." ? " точка " : " запятая ")
+    .replace(/\d+/g, digits => ` ${readDigits(digits)} `)
     .replace(/(?<=\s|^)\+(?=\s)/g, "плюс")
     .replace(/(?<=\s|^)=(?=\s|$)/g, "равно");
 }
@@ -117,52 +55,60 @@ const LETTERS: Record<string, string> = {
   q: "кью", r: "ар", s: "эс", t: "ти", u: "ю", v: "ви", w: "даблъю", x: "икс", y: "уай", z: "зет",
 };
 
-/** Letter names read as one word with the stress on the last letter. */
+/** Letter names joined into one word with the stress on the last letter. */
 function spell(letters: string): string {
   const names = [...letters.toLowerCase()].map((c) => LETTERS[c]);
   names.push(names.pop()!.replace(/[аеёиоуыэюя]/, (v) => STRESS + v));
-  return names.join("");
+  return names.join("-");
 }
 
-const LATIN: [RegExp, string][] = [
-  [/sch/g, "ш"], [/sh/g, "ш"], [/ch/g, "ч"], [/th/g, "т"], [/ph/g, "ф"], [/ck/g, "к"], [/qu/g, "кв"], [/oo/g, "у"], [/ee/g, "и"], [/ea/g, "и"],
-  [/ou/g, "ау"], [/kh/g, "х"], [/zh/g, "ж"], [/ts/g, "ц"], [/ya/g, "я"], [/yu/g, "ю"], [/c(?=[eiy])/g, "с"], [/(?<=[bcdfgklmnprstvz])e$/g, ""],
-  [/([a-z])\1/g, "$1"], [/x/g, "кс"], [/^e/g, "э"], [/^y(?=[aeiou])/g, "й"],
-];
-const LATIN_SINGLE: Record<string, string> = {
-  a: "а", b: "б", c: "к", d: "д", e: "е", f: "ф", g: "г", h: "х", i: "и", j: "дж", k: "к", l: "л", m: "м", n: "н", o: "о", p: "п",
-  q: "к", r: "р", s: "с", t: "т", u: "у", v: "в", w: "в", y: "и", z: "з",
-};
-
-function transliterate(word: string): string {
-  if (word.length === 1 || /^[A-Z]{2,4}$/.test(word) || !/[aeiouy]/i.test(word)) return spell(word);
-  let s = word.toLowerCase();
-  for (const [rx, to] of LATIN) s = s.replace(rx, to);
-  return s.replace(/[a-z]/g, (c) => LATIN_SINGLE[c]);
+/** Latin words are read by the voice's own rules; abbreviations and words without vowels are spelled. */
+function readLatin(word: string): string {
+  return word.length === 1 || /^[A-Z]{2,4}$/.test(word) || !/[aeiouy]/i.test(word) ? spell(word) : word;
 }
 
 const PROCLITIC_LETTERS = new Set(["в", "к", "с", "б", "ж"]);
 
+/**
+ * Whether a line break falls inside a sentence: the sentence began with a capital letter and goes on with a small one.
+ * Lists, headings and verse therefore stay separate. An unknown continuation counts as a possible one.
+ */
+export function wrapsSentence(before: string, after: string): boolean {
+  if (/^[^\S\n]*(?:\n|[^\s\p{Ll}])/u.test(after)) return false;
+  const sentence = before.split(/(?<=[.!?…])\s+|:\s*(?:\n|$)/).at(-1)!;
+  return /^[^\p{L}\d]*\p{Lu}/u.test(sentence);
+}
+
+/** Closes every line that does not already end with punctuation, except where a sentence is only wrapped. */
+function joinLines(text: string): string {
+  const lines = text.split(/\r?\n/), closed: string[] = [];
+  let current = lines[0];
+  for (let i = 1; i < lines.length; i++) {
+    if (wrapsSentence(current, i < lines.length - 1 ? `${lines[i]}\n` : lines[i])) current = `${current.trimEnd()} ${lines[i].trimStart()}`;
+    else {
+      if (current.trim()) closed.push(/[^\s.!?…,;:]\s*$/.test(current) ? `${current}.` : current);
+      current = lines[i];
+    }
+  }
+  closed.push(current);
+  return closed.join("\n");
+}
+
 /** Turns raw text into phrases of Cyrillic words; STRESS marks are preserved. */
 export async function normalizeText(text: string, lexicon: LexiconRule[]): Promise<TextPhrase[]> {
   if (shouldYield()) await yieldTurn();
-  const marked = text
-    .normalize("NFC")
-    .replace(/(?<!\d)(0?[1-9]|[12]\d|3[01])([./-])(0?[1-9]|1[0-2])\2([12]\d{3})(?!\d)(?:\s*г\.)?/gu,
-      (_, day, _sep, month, year) => `${Number(day)} ${MONTH_NAMES[Number(month) - 1]} ${year} года`)
+  const marked = readNumbers(joinLines(text.normalize("NFC").replace(/[^\S\r\n]+/g, " ")))
     .replace(/(?<!\p{L})([А-ЯЁ][а-яё]+)\s+([IVX]+)(?!\p{L})(?!\s+(?:век|столети|в\.))/gu,
       (_, name, roman) => `${name} ${ordinal(parseRoman(roman), "ый")}`)
     .replace(/([аеёиоуыэюя])\u0301/gi, `${STRESS}$1`)
     .replace(/\+(?=[аеёиоуыэюя])/gi, STRESS)
-    .replace(/\u00AD/g, "")
-    .replace(/[\u00A0\u202F\t]/g, " ")
-    // Lines are separate utterances unless they already end with punctuation.
-    .replace(/([^\s.!?…,;:])[ ]*\r?\n\s*/g, "$1. ");
-  const clean = expandNumbers(await applyLexiconRules(marked, lexicon))
+    .replace(/\u00AD/g, "");
+  // The voice's rules glue some parts together: "25 декабря-2024".
+  const clean = expandNumbers((await applyLexiconRules(marked, lexicon)).replace(/(?<=\p{L})-(?=\d)/gu, " "))
     .replace(/(?:(?<!\p{L})[А-ЯЁ]\.\s?){2,}/gu, (s) => `${spell(s.replace(/[.\s]/g, ""))} `)
     .replace(/(?<!\p{L})([БВГДЖЗКЛМНПРСТФХЦЧШЩ])\.(?=\s*[А-ЯЁ])/gu, (_, c: string) => spell(c))
     .replace(/(?<!\p{L})[БВГДЖЗЙКЛМНПРСТФХЦЧШЩ]{2,}(?!\p{L})/gu, spell)
-    .replace(/[a-z]+/gi, transliterate);
+    .replace(/[a-z]+/gi, readLatin);
 
   const phrases: TextPhrase[] = [];
   let words: string[] = [];
@@ -172,11 +118,11 @@ export async function normalizeText(text: string, lexicon: LexiconRule[]): Promi
     else if (phrases.length && end !== "pause" && phrases[phrases.length - 1].end === "pause") phrases[phrases.length - 1].end = end;
     words = [];
   };
-  for (const [token] of clean.matchAll(new RegExp(`[а-яё${STRESS}]+|[.!?…]+|[,;:()\\[\\]—–]|\\s-\\s`, "giu"))) {
+  for (const [token] of clean.matchAll(new RegExp(`[а-яёa-z${STRESS}]+(?:-[а-яёa-z${STRESS}]+)*|[.!?…]+|[,;:]`, "giu"))) {
     if (shouldYield()) await yieldTurn();
-    if (/[а-яё]/i.test(token)) {
+    if (/[а-яёa-z]/i.test(token)) {
       const w = token.toLowerCase();
-      const lone = !/[аеёиоуыэюя]/.test(w) && !(w.length === 1 && PROCLITIC_LETTERS.has(w));
+      const lone = !/[аеёиоуыэюяaeiouy]/.test(w) && !(w.length === 1 && PROCLITIC_LETTERS.has(w));
       words.push(lone ? spell(w) : w);
     } else if (/[.!?…]/.test(token)) close(token.includes("?") ? "question" : token.includes("!") ? "exclamation" : "period");
     else close("pause");

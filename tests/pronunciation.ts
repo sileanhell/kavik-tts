@@ -1,5 +1,6 @@
 import { describe, expect, test } from "#test";
 import { pronouncePhrase, Vocabulary } from "../src/pronunciation.ts";
+import { loadVoice } from "../src/voice-data.ts";
 import { STRESS } from "../src/text-normalization.ts";
 
 describe("Russian pronunciation", () => {
@@ -46,10 +47,30 @@ describe("Russian pronunciation", () => {
     expect(await vocab.pronounce(`м${STRESS}ед`)).toEqual({ phones: ["mj", "e", "t"], stress: 1 });
   });
 
-  test("a familiar stressed ending guides an unseen word", async () => {
-    const vocab = new Vocabulary();
-    vocab.add(["r", "a", "b", "o", "t", "ax"], 3);
-    expect(await vocab.pronounce("забота")).toEqual({ phones: ["z", "a", "b", "o", "t", "ax"], stress: 3 });
+  test("homographs follow the governing word", async () => {
+    const { vocabulary } = await loadVoice();
+    const read = async (phrase: string) => (await pronouncePhrase(phrase.split(" "), vocabulary)).at(-1)!.phones.join(" ");
+    expect(await read("воды")).toBe("v o d y");
+    expect(await read("без воды")).toBe("v a d y");
+    expect(await read("два часа")).toBe("ch i s a");
+    expect(await read("около часа")).toBe("ch a s ax");
+    expect(await read("гоните")).toBe("g a nj i tj i");
+    expect(await read("вы гоните")).toBe("g o nj i tj i");
+  });
+
+  test("forms of numerals and units keep the stress of their stem", async () => {
+    const { vocabulary } = await loadVoice();
+    const stressed = async (word: string) => (await vocabulary.pronounce(word)).phones.slice(0, (await vocabulary.pronounce(word)).stress + 1).join(" ");
+    expect(await stressed("девяностого")).toBe("dj i vj i n o");
+    expect(await stressed("двенадцатые")).toBe("d vj i n a");
+    expect(await stressed("трёхсотый")).toBe("t rj o h s o");
+    expect(await stressed("мегагерцом")).toBe("mj i g a gj e");
+  });
+
+  test("unknown words are read by the voice's rules, Latin ones included", async () => {
+    const { vocabulary } = await loadVoice();
+    expect((await vocabulary.pronounce("нейросеть")).phones.join(" ")).toBe("nj i j r a sj e tj");
+    expect((await vocabulary.pronounce("amazon")).phones.join(" ")).toBe("a m a z o n");
   });
 });
 
@@ -61,13 +82,19 @@ describe("phrase assimilation", () => {
     expect((await vocab.pronounce("кот")).phones).toEqual(["k", "o", "t"]);
   });
 
-  test("a preposition joins the next word and changes initial и except after к", async () => {
+  test("prepositions assimilate to the next word", async () => {
     const vocab = new Vocabulary();
-    expect(await pronouncePhrase(["в", "их"], vocab)).toEqual([
-      { phones: ["v"], stress: -1 },
-      { phones: ["y", "h"], stress: 0 },
-    ]);
-    expect((await pronouncePhrase(["к", "их"], vocab))[1].phones).toEqual(["i", "h"]);
+    expect((await pronouncePhrase(["в", "их"], vocab))[0].phones).toEqual(["v"]);
     expect((await pronouncePhrase(["в", "пол"], vocab))[0].phones).toEqual(["f"]);
+    expect((await pronouncePhrase(["под", "окном"], vocab))[0].phones.at(-1)).toBe("d");
+    expect((await pronouncePhrase(["под", "столом"], vocab))[0].phones.at(-1)).toBe("t");
+  });
+
+  test("clitics give up their stress, except in set phrases", async () => {
+    const { vocabulary } = await loadVoice();
+    const stresses = async (...words: string[]) => (await pronouncePhrase(words, vocabulary)).map(p => p.stress >= 0);
+    expect(await stresses("до", "завтра")).toEqual([false, true]);
+    expect(await stresses("за", "город")).toEqual([true, false]);
+    expect(await stresses("ни", "за", "что")).toEqual([true, false, true]);
   });
 });

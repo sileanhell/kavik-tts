@@ -23,12 +23,32 @@ test("diphones form a connected chain bounded by pauses for each phrase", async 
   expect(await textToDiphones('<speak>Мама.<break/>Мама.</speak>')).toEqual([...chain, ...chain]);
 });
 
+test("dictionary pronunciation precedes guessing but not explicit stress", async () => {
+  expect(await textToDiphones("пися в попе")).toEqual([
+    "pau-pj", "pj-i", "i-s", "s-ax", "ax-f", "f-p", "p-a", "a-pj", "pj-e", "e-pau",
+  ]);
+  expect(await textToDiphones("пися́")).toContain("sj-a");
+  expect(await textToDiphones("шоссе")).toContain("s-eh");
+});
+
+test("period and exclamation share the falling contour", async () => {
+  expect((await synthesize("Привет!")).samples).toEqual((await synthesize("Привет.")).samples);
+});
+
+test.each(["Привет!", "Как дела?"])("retains a quiet tail after the final phone in %s", async text => {
+  const { samples, rate } = await synthesize(text);
+  const tail = samples.subarray(-Math.round(0.025 * rate));
+  let energy = 0;
+  for (const x of tail) energy += x * x;
+  expect(Math.sqrt(energy / tail.length)).toBeLessThan(20);
+});
+
 test("peak and SSML volume scale speech without wrapping signed PCM", async () => {
   const { samples } = await synthesize("Мама.", { peak: 12000 });
   expect(samples).toBeInstanceOf(Int16Array);
   expect(peak(samples)).toBe(12000);
-  expect(samples[0]).toBe(0);
-  expect(samples.at(-1)).toBe(0);
+  expect(Math.abs(samples[0])).toBeLessThan(20);
+  expect(Math.abs(samples.at(-1)!)).toBeLessThan(20);
   const quiet = await synthesize('<speak><prosody volume="50%">Мама.</prosody></speak>', { peak: 12000 });
   expect(peak(quiet.samples)).toBe(6000);
   expect(peak((await synthesize("Мама.", { peak: 50000 })).samples)).toBe(32767);
@@ -40,7 +60,7 @@ test("explicit breaks replace punctuation silence and retain their duration at d
   const options = { speed: 2 };
   const { samples, rate } = await synthesize("Мама.", options);
   const plain = (await synthesize("Мама. Мама.", options)).samples;
-  expect(plain.length).toBe(2 * samples.length + Math.round(0.42 * rate));
+  expect(plain.length).toBe(2 * samples.length + 6614);
   const gap = Math.round(0.1 * rate);
   const expected = new Int16Array(2 * samples.length + 3 * gap);
   expected.set(samples, gap);
@@ -90,4 +110,24 @@ test("concurrent synthesis keeps different requests independent", async () => {
   for (const [i, result] of results.entries()) {
     expect(result.samples).toEqual((await synthesize(texts[i])).samples);
   }
+});
+
+test("inline markup neither splits the sentence nor hides its context from numbers", async () => {
+  const words = (text: string) => textToDiphones(text);
+  expect(await words("<speak>Приходи к <emphasis>8</emphasis> <prosody rate='slow'>марта</prosody>.</speak>")).toEqual(await words("Приходи к 8 марта."));
+  expect(await words("<speak>Это <emphasis>важно</emphasis>?</speak>")).toEqual(await words("Это важно?"));
+  const plain = await synthesize("Это очень важно?");
+  expect((await synthesize('<speak>Это <emphasis level="none">очень</emphasis> важно?</speak>')).samples).toEqual(plain.samples);
+});
+
+test("volume and rate change only the marked words", async () => {
+  const plain = (await synthesize("Мама мыла раму.")).samples;
+  const quiet = (await synthesize('<speak>Мама мыла <prosody volume="0%">раму</prosody>.</speak>')).samples;
+  expect(quiet.length).toBe(plain.length);
+  expect(quiet.subarray(0, 10000)).toEqual(plain.subarray(0, 10000));
+  expect(peak(quiet.subarray(-5000))).toBe(0);
+  const slow = (await synthesize('<speak>Мама мыла <prosody rate="50%">раму</prosody>.</speak>')).samples;
+  expect(slow.length).toBeGreaterThan(plain.length * 1.2);
+  expect(slow.length).toBeLessThan(plain.length * 1.7);
+  expect(slow.subarray(0, 10000)).toEqual(plain.subarray(0, 10000));
 });

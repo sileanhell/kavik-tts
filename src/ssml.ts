@@ -1,4 +1,6 @@
-interface Prosody {
+import { wrapsSentence } from "./text-normalization.ts";
+
+export interface Prosody {
   pitch: number;
   speed: number;
   intonation: number;
@@ -16,7 +18,18 @@ export interface SpeechOptions {
   ssml?: boolean;
 }
 
-export type Section = { text: string; settings: Prosody; cut: boolean } | { silence: number };
+/** Text between two tags. */
+export interface Span {
+  text: string;
+  settings: Prosody;
+}
+/** A sentence with its inline markup; `cut` means that it goes on in the next section. */
+interface Sentence {
+  spans: Span[];
+  cut: boolean;
+}
+export type Section = Sentence | { silence: number };
+
 const levels: Record<string, number> = { "x-low": 0.7, low: 0.85, medium: 1, default: 1, high: 1.2, "x-high": 1.5 };
 const rates: Record<string, number> = { "x-slow": 0.6, slow: 0.8, medium: 1, default: 1, fast: 1.25, "x-fast": 1.6 };
 const pauses: Record<string, number> = { none: 0, "x-weak": 60, weak: 120, medium: 250, strong: 420, "x-strong": 750 };
@@ -40,6 +53,9 @@ function multiplier(value: string, name: string): number {
   throw new SyntaxError(`Invalid ${name}: ${value}`);
 }
 
+/** Text without sentence punctuation is cut at the next space after this many characters when streamed or marked up. */
+const MAX_SENTENCE = 1000;
+
 /** Stateful subset of SSML. Never resolves external entities or resources. */
 export class SpeechReader {
   private settings: Prosody;
@@ -47,6 +63,11 @@ export class SpeechReader {
   private stack: { name: string; parent: Prosody }[] = [];
   private pending = "";
   private closed = false;
+  private spans: Span[] = [];
+  private length = 0;
+  private ready: Section[] = [];
+  /** Text before a <break/>: the next letter tells whether the sentence goes on. */
+  private undecided?: Sentence;
 
   constructor(options: SpeechOptions) {
     this.markup = options.ssml;
@@ -114,45 +135,77 @@ export class SpeechReader {
       if (!final && "<speak".startsWith(lead)) return;
       this.markup = /^<speak\b/.test(lead);
     }
-    const s = this.pending;
+    const s = this.pending, split = stream || this.markup;
     let start = 0;
     for (let i = 0; i < s.length; i++) {
       const tag = this.markup && s[i] === "<";
-      const cut = stream && i - start >= 120 && /\s/.test(s[i]);
+      const cut = split && this.length + i - start >= MAX_SENTENCE && /\s/.test(s[i]);
       if (!tag && !cut) {
-        if (!stream || !/[.!?…,;:\n]/.test(s[i])) continue;
-        if (s[i] !== "\n" && i + 1 < s.length && !/\s/.test(s[i + 1])) continue;
-        if (/[.,:]/.test(s[i]) && i + 1 === s.length && /\d/.test(s[i - 1])) continue;
-        if (s[i] === "." && /(?:^|\s)(?:[а-яё]|руб|тыс|млн|млрд|им|ул|просп|стр|др|гг)$/iu.test(s.slice(start, i))) continue;
+        if (!split || !/[.!?…\n]/.test(s[i])) continue;
+        if (s[i] === "\n") {
+          // Tags may follow the line break, so only the complete sentence can tell what it means.
+          if (this.markup || wrapsSentence(s.slice(start, i), s.slice(i + 1))) continue;
+        } else if (i + 1 < s.length && !/\s/.test(s[i + 1]) && !(this.markup && s[i + 1] === "<")) continue;
+        if (s[i] === "." && i + 1 === s.length && /\d/.test(s[i - 1])) continue;
+        if (s[i] === "." && /(?:^|\s)(?:[а-яё]|руб|тыс|млн|млрд|им|ул|просп|стр|др|гг|кв|тел)$/iu.test(s.slice(Math.max(start, i - 8), i))) continue;
       }
       const stop = tag ? i : i + 1;
-      if (stop > start) yield* this.section(s.slice(start, stop), cut);
+      this.add(s.slice(start, stop));
       start = stop;
-      if (tag) {
+      if (!tag) this.close(cut);
+      else {
         const end = s.indexOf(">", i + 1);
         if (end < 0) {
           if (final || s.length - i > 4096) throw new SyntaxError("Unterminated SSML tag");
           break;
         }
         const pause = this.tag(s.slice(i, end + 1));
-        if (pause) yield pause;
+        if (pause) {
+          this.close(false);
+          const last = this.ready.at(-1);
+          if (last && "spans" in last && !/[.!?…,;:]\s*$/.test(last.spans.map(({ text }) => text).join(""))) this.undecided = last;
+          this.ready.push(pause);
+        }
+        if (this.closed) this.close(false);
         i = end;
         start = end + 1;
       }
+      yield* this.drain();
     }
     this.pending = s.slice(start);
     if (final) {
       if (this.stack.length) throw new SyntaxError(`Unclosed <${this.stack.at(-1)!.name}>`);
-      yield* this.section(this.pending, false);
+      this.add(this.pending);
       this.pending = "";
+      this.close(false);
+      this.undecided = undefined;
     }
+    yield* this.drain();
   }
 
-  private *section(raw: string, cut: boolean): Generator<Section> {
-    let text = raw.trimStart();
-    if (!text) return;
+  private add(raw: string): void {
+    let text = this.spans.length ? raw : raw.trimStart();
+    if (!text || this.closed && !text.trim()) return;
     if (this.closed) throw new SyntaxError("Text after </speak>");
     if (this.markup) text = text.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-    yield { text, settings: this.settings, cut };
+    if (this.undecided && text.trim()) {
+      this.undecided.cut = /^[^\p{L}\d]*\p{Ll}/u.test(text);
+      this.undecided = undefined;
+    }
+    // "<prosody>Заголовок</prosody><prosody>Текст</prosody>" are two lines.
+    const previous = this.spans.at(-1);
+    if (previous && /[\p{Ll}\d]$/u.test(previous.text) && /^\p{Lu}/u.test(text)) text = `\n${text}`;
+    this.spans.push({ text, settings: this.settings });
+    this.length += text.length;
+  }
+
+  private close(cut: boolean): void {
+    if (this.spans.some(({ text }) => text.trim())) this.ready.push({ spans: this.spans, cut });
+    this.spans = [];
+    this.length = 0;
+  }
+
+  private *drain(): Generator<Section> {
+    while (this.ready.length && !this.undecided) yield this.ready.shift()!;
   }
 }

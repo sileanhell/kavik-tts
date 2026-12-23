@@ -1,4 +1,5 @@
 export type Gender = "m" | "f" | "n";
+export type Case = "nom" | "gen" | "dat" | "acc" | "ins" | "pre";
 
 const UNITS = ["ноль", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять",
   "одиннадцать", "двенадцать", "тринадцать", "четырнадцать", "пятнадцать", "шестнадцать", "семнадцать", "восемнадцать", "девятнадцать"];
@@ -31,33 +32,75 @@ export function plural(n: number, forms: readonly [string, string, string]): str
   return u === 1 ? forms[0] : u > 1 && u < 5 ? forms[1] : forms[2];
 }
 
-function below1000(n: number, gender: Gender): string[] {
-  const out: string[] = [];
-  if (n >= 100) out.push(HUNDREDS[Math.floor(n / 100)]);
+/** 1, 21, 101, but not 11: takes a singular noun. */
+export function isOne(n: number): boolean {
+  return n % 10 === 1 && n % 100 !== 11;
+}
+
+const ONE: Record<Case, readonly [m: string, f: string, n: string]> = {
+  nom: ["один", "одна", "одно"], gen: ["одного", "одной", "одного"], dat: ["одному", "одной", "одному"],
+  acc: ["один", "одну", "одно"], ins: ["одним", "одной", "одним"], pre: ["одном", "одной", "одном"],
+};
+/** Oblique forms of 2, 3 and 4; the prepositional equals the genitive. */
+const FEW: Record<"gen" | "dat" | "ins", readonly string[]> = {
+  gen: ["двух", "трёх", "четырёх"], dat: ["двум", "трём", "четырём"], ins: ["двумя", "тремя", "четырьмя"],
+};
+
+function below1000(n: number, gender: Gender, form: Case): string[] {
+  const out: string[] = [], plain = form === "nom" || form === "acc", ins = form === "ins";
+  const few = form === "dat" || ins ? FEW[form] : FEW.gen;
+  const hundreds = Math.floor(n / 100);
   let rest = n % 100;
+  if (hundreds) {
+    if (plain) out.push(HUNDREDS[hundreds]);
+    else if (hundreds === 1) out.push("ста");
+    else if (form === "gen") out.push(PREFIX_HUNDREDS[hundreds]);
+    else {
+      const stem = hundreds < 5 ? few[hundreds - 2] : ins ? instrumental(hundreds) : PREFIX_UNITS[hundreds];
+      out.push(stem + { dat: "стам", ins: "стами", pre: "стах" }[form]);
+    }
+  }
   if (rest >= 20) {
-    out.push(TENS[Math.floor(rest / 10)]);
+    const tens = Math.floor(rest / 10);
+    if (plain) out.push(TENS[tens]);
+    else if (tens === 4) out.push("сорока");
+    else if (tens === 9) out.push("девяноста");
+    else if (ins) out.push(tens < 4 ? `${TENS[tens]}ю` : `${instrumental(tens)}десятью`);
+    else out.push(PREFIX_TENS[tens]);
     rest %= 10;
   }
-  if (rest === 1) out.push(gender === "f" ? "одна" : gender === "n" ? "одно" : "один");
-  else if (rest === 2) out.push(gender === "f" ? "две" : "два");
-  else if (rest) out.push(UNITS[rest]);
+  if (rest === 1) out.push(ONE[form][gender === "f" ? 1 : gender === "n" ? 2 : 0]);
+  else if (rest && plain) out.push(rest === 2 && gender === "f" ? "две" : UNITS[rest]);
+  else if (rest && rest < 5) out.push(few[rest - 2]);
+  else if (rest) out.push(ins ? instrumental(rest) : PREFIX_UNITS[rest]);
   return out;
 }
 
-export function cardinal(n: number, gender: Gender = "m"): string {
-  if (n === 0) return UNITS[0];
+/** Instrumental of 5-19: "пятью", "восемью". */
+function instrumental(n: number): string {
+  return `${UNITS[n]}ю`;
+}
+
+const ZERO: Record<Case, string> = { nom: "ноль", gen: "ноля", dat: "нолю", acc: "ноль", ins: "нолём", pre: "ноле" };
+
+function scaleName(scale: number, group: number, form: Case): string {
+  const { forms, gender } = SCALES[scale], one = isOne(group), feminine = gender === "f";
+  if (form === "nom" || form === "acc") return one && feminine && form === "acc" ? "тысячу" : plural(group, forms);
+  if (form === "gen") return forms[one ? 1 : 2];
+  const stem = feminine ? "тысяч" : forms[0];
+  if (!one) return stem + { dat: "ам", ins: "ами", pre: "ах" }[form];
+  return stem + (feminine ? { dat: "е", ins: "ей", pre: "е" } : { dat: "у", ins: "ом", pre: "е" })[form];
+}
+
+export function cardinal(n: number, gender: Gender = "m", form: Case = "nom"): string {
+  if (n === 0) return ZERO[form];
   if (n >= LIMIT) return digitByDigit(String(n));
   const out: string[] = [];
   for (let scale = SCALES.length - 1; scale >= 0; scale--) {
     const group = Math.floor(n / 1000 ** scale) % 1000;
     if (!group) continue;
-    if (scale && group === 1 && !out.length) {
-      out.push(SCALES[scale].forms[0]);
-      continue;
-    }
-    out.push(...below1000(group, scale ? SCALES[scale].gender : gender));
-    if (scale) out.push(plural(group, SCALES[scale].forms));
+    if (!scale || group !== 1 || out.length) out.push(...below1000(group, scale ? SCALES[scale].gender : gender, form));
+    if (scale) out.push(scaleName(scale, group, form));
   }
   return out.join(" ");
 }

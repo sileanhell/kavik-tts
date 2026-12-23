@@ -1,10 +1,13 @@
 import { STRESS } from "./text-normalization.ts";
 import { shouldYield, yieldTurn } from "./runtime.ts";
+import type { Frontend } from "./frontend.ts";
 
 export interface Pronunciation {
   phones: string[];
-  /** Index of the stressed vowel in `phones`, -1 for clitics. */
+  /** Index of the last stressed vowel in `phones`, -1 for clitics. */
   stress: number;
+  /** Consecutive syllables; `end` is the index after the last phone. */
+  syllables?: { end: number; stressed: boolean }[];
 }
 
 const VOWEL_LETTERS = "аеёиоуыэюя";
@@ -14,15 +17,51 @@ const CONS: Record<string, string> = {
 };
 const SOFTENS = new Set([..."еёиюяь"]);
 const SOFT_PAIRED = new Set(["b", "v", "g", "d", "z", "k", "l", "m", "n", "p", "r", "s", "t", "f", "h"]);
-const TO_VOICELESS: Record<string, string> = { b: "p", bj: "pj", v: "f", vj: "fj", g: "k", gj: "kj", d: "t", dj: "tj", zh: "sh", z: "s", zj: "sj" };
+const TO_VOICELESS: Record<string, string> = { b: "p", bj: "pj", v: "f", vj: "fj", g: "k", gj: "kj", d: "t", dj: "tj", zh: "sh", zzh: "sch", z: "s", zj: "sj" };
 const TO_VOICED: Record<string, string> = Object.fromEntries(Object.entries(TO_VOICELESS).map(([a, b]) => [b, a]));
 const VOICELESS = new Set([...Object.values(TO_VOICELESS), "h", "hj", "ts", "ch", "sch"]);
 /** в is devoiced like other obstruents but does not voice its neighbours. */
 const VOICING = new Set(Object.keys(TO_VOICELESS).filter((p) => p !== "v" && p !== "vj"));
 const PHONE_VOWELS = new Set(["a", "ax", "o", "e", "eh", "i", "y", "u"]);
 const SOFT_DENTALS = new Set(["tj", "dj", "sj", "zj", "nj", "lj"]);
-/** Prepositions form one phonetic word with the next word, so they do not devoice on their own. */
-const PREPOSITIONS = new Set(["в", "с", "к", "из", "без", "под", "над", "от", "об", "перед", "через"]);
+/** Words whose final consonant assimilates like the middle of a word. */
+const OPEN_ENDINGS = new Set(["без", "в", "из", "из-под", "над", "об", "перед", "по-над", "под", "через", "чтоб"]);
+/** Words that lose their stress before another word of the phrase. */
+const CLITICS = new Set(["без", "безо", "во", "для", "до", "за", "из", "из-за", "из-под", "ко", "на", "над", "о", "об", "обо", "от",
+  "перед", "по", "под", "при", "про", "со", "среди", "через", "у", "бы", "ведь", "же", "и", "ли", "не"]);
+/** Set phrases where the clitic keeps the stress and the following word gives it up: "за́ город". */
+const STRESSED_CLITICS: Record<string, string> = {
+  без: "году вести толку четверти", до: "смерти", за: "уши сто три ухо два нос гору зиму ногу сеном слово город полночь",
+  из: "виду дому лесу носу",
+  на: "сто год два уши душу зиму небо день воду ноги ногу ночь печь поле руку угол берег весну спину шесть голову десять сторону озери сердце",
+  не: "был дан", от: "роду", под: "нос воду гору ноги руки вечер носом", по: "два три уху цепи двое лесу морю полу полю трое",
+  со: "сто", у: "моря",
+};
+/** Grammatical cases that a word asks of the next one: genitive, dative, accusative (l), prepositional (r). */
+const GOVERNMENT = new Map<string, string>();
+for (const [cases, words] of [
+  ["g", "без близ более больше вдоль вместо вне внутри возле вокруг для до из из-за из-под конец конца конце концом концу кроме менее мимо"
+    + " начала начале начало началом около от порядка после против ради рубеж рубежа рубеже рубежом рубежу свыше середина середине серединой"
+    + " серединою середину середины среди у меж между"
+    + " два две три четыре нет ни помощью кусок куска куску куском куске куски кусков кускам кусками кусках"],
+  ["t", "благодаря вопреки к навстречу подобно согласно"],
+  ["r", "во при в"],
+  ["l", "за про сквозь через чрез"],
+  ["lr", "на о об под"],
+  ["", "над перед"],
+  ["tl", "по"],
+  ["gl", "с со"],
+]) for (const word of words.split(" ")) GOVERNMENT.set(word, cases);
+
+/** Which reading of a homograph fits between its neighbours; the dictionary holds it as "word:mark". */
+function readingMarks(word: string, before = "", after = ""): string {
+  if ("вксбж".includes(word)) return before === "буква" || !after && !"бж".includes(word) ? "n" : "";
+  if (word === "часа" && before) return /^(?:два|три|четыре)$/.test(before) ? "o" : "g";
+  return GOVERNMENT.get(before) ?? (/.(?:[ое]го|[ое]й)$/.test(before) || after === "нет" ? "g" : "");
+}
+
+/** Sonorants and в neither voice nor devoice their neighbours. */
+const NEUTRAL = new Set(["l", "lj", "m", "mj", "n", "nj", "r", "rj", "v", "vj", "j"]);
 
 const SPELLING: [RegExp, string][] = [
   [/ться$|тся$/, "ца"],
@@ -161,6 +200,36 @@ export class Vocabulary {
   private readonly counts = new Map<string, number>();
   private readonly cache = new Map<string, Promise<Pronunciation>>();
 
+  /** `dictionary`: sorted "word phone phone1 …" lines, decoded only for words used by the caller. */
+  constructor(private readonly dictionary = "", readonly frontend?: Frontend) {}
+
+  private lookup(word: string): string[] | undefined {
+    const text = this.dictionary;
+    let lo = 0, hi = text.length;
+    while (lo < hi) {
+      const start = text.lastIndexOf("\n", ((lo + hi) >>> 1) - 1) + 1;
+      const space = text.indexOf(" ", start);
+      const key = text.slice(start, space);
+      if (word < key) hi = start;
+      else if (word > key) lo = text.indexOf("\n", space) + 1;
+      else return text.slice(space + 1, text.indexOf("\n", space)).split(" ");
+    }
+  }
+
+  /** Splits the stress digits off and marks the syllables; "-" is a fixed syllable boundary. */
+  private spoken(transcription: string[]): Pronunciation {
+    const breaks: number[] = [];
+    const marked = transcription.filter((p, i) => p !== "-" || void breaks.push(i - breaks.length));
+    const phones = marked.map(p => p.replace("1", ""));
+    let start = 0;
+    const syllables = this.frontend?.syllabify(marked, breaks).map(end => {
+      const stressed = marked.slice(start, end).some(p => p.endsWith("1"));
+      start = end;
+      return { end, stressed };
+    });
+    return { phones, stress: marked.findLastIndex(p => p.endsWith("1")), syllables };
+  }
+
   /** One character per phone, so affix comparison is plain string work. */
   private key(phones: string[], stress: number): string {
     let s = "";
@@ -182,9 +251,15 @@ export class Vocabulary {
     return this.counts.get(this.key(p.phones, p.stress)) ?? 0;
   }
 
-  pronounce(word: string): Promise<Pronunciation> {
-    let hit = this.cache.get(word);
-    if (!hit) this.cache.set(word, (hit = this.resolve(word)));
+  /** `marks`: acceptable readings of a homograph. The usual one is taken unless exactly one of them exists. */
+  pronounce(word: string, marks = "", before?: string): Promise<Pronunciation> {
+    const has = (mark: string) => this.lookup(`${word}:${mark}`) !== undefined;
+    let known = [...marks].filter(has);
+    // The imperative ("гони́те!") wins over the present tense ("вы го́ните").
+    if (known.length !== 1 && has("m") && has("v")) known = [before === "вы" ? "v" : "m"];
+    const key = known.length === 1 ? `${word}:${known[0]}` : word;
+    let hit = this.cache.get(key);
+    if (!hit) this.cache.set(key, (hit = this.resolve(key)));
     return hit;
   }
 
@@ -192,6 +267,28 @@ export class Vocabulary {
     if (shouldYield()) await yieldTurn();
     // Rewrites can remove consonants. Track explicit stress by syllable.
     const mark = raw.indexOf(STRESS);
+    if (mark < 0) {
+      const entry = this.lookup(raw);
+      if (entry) return this.spoken(entry);
+    }
+    if (raw.includes("-")) {
+      const whole: Pronunciation = { phones: [], stress: -1, syllables: [] };
+      for (const part of raw.split("-")) {
+        const { phones, stress, syllables = [] } = await this.pronounce(part, "");
+        const at = whole.phones.length;
+        // In a spelled abbreviation only the marked letter is stressed, but the others keep their full vowels.
+        if (mark >= 0 && !part.includes(STRESS)) {
+          whole.phones.push(...phones.map((p, i) => i === stress && p === "e" ? "eh" : p));
+          whole.syllables!.push(...syllables.map(s => ({ end: s.end + at, stressed: false })));
+          continue;
+        }
+        whole.phones.push(...phones);
+        if (stress >= 0) whole.stress = at + stress;
+        whole.syllables!.push(...syllables.map(s => ({ ...s, end: s.end + at })));
+      }
+      return whole;
+    }
+    if (mark < 0 && this.frontend) return this.spoken(this.frontend.read(raw));
     const syllable = mark < 0 ? -1 : (raw.slice(0, mark).match(/[аеёиоуыэюя]/g)?.length ?? 0);
     let word = raw.replaceAll(STRESS, "");
     for (const [rx, to] of SPELLING) word = word.replace(rx, to);
@@ -204,7 +301,7 @@ export class Vocabulary {
     const fixed = vowels[syllable] ?? yo;
     const places = fixed >= 0 ? [fixed] : vowels.length === 1 ? [vowels[0], -1] : vowels;
 
-    let best: Pronunciation | null = null, bestScore = 0;
+    let best: Pronunciation | undefined, bestScore = 0;
     for (const at of places) {
       if (shouldYield()) await yieldTurn();
       for (const options of [{}, { yo: true }, { hardE: true }] as Options[]) {
@@ -214,87 +311,59 @@ export class Vocabulary {
         for (const p of expand(t.slots, t.stress)) {
           // A spelled е is ё only when the corpus clearly says so.
           const score = this.count(p) * (options.yo ? 0.25 : 1);
-          if (score > bestScore) [best, bestScore] = [p, score];
+          if (!best || score > bestScore) [best, bestScore] = [p, score];
         }
       }
     }
-    return best ?? this.guess(word, places.filter((at) => at >= 0));
-  }
-
-  /** Unknown word: votes of corpus words sharing an ending or a beginning, weighted by the shared length. */
-  async guess(word: string, places: number[]): Promise<Pronunciation> {
-    const variants = places.map((at) => {
-      const t = transcribe(word, at, {});
-      const p: Pronunciation = expand(t.slots, t.stress).next().value!;
-      const vowelsAfter = p.phones.slice(p.stress + 1).filter((x) => PHONE_VOWELS.has(x)).length;
-      const vowelsBefore = p.phones.slice(0, p.stress).filter((x) => PHONE_VOWELS.has(x)).length;
-      return { p, key: this.key(p.phones, p.stress), vowelsAfter, vowelsBefore, score: 0 };
-    });
-    if (variants.length === 1) return variants[0].p;
-    const target = new Set(variants.map((x) => x.key));
-    const shapes = await (this.shapeList ??= this.shapes());
-    for (let i = 0; i < shapes.length; i++) {
-      if (!(i & 511) && shouldYield()) await yieldTurn();
-      const { key, before, after } = shapes[i];
-      if (target.has(key)) continue;
-      for (const v of variants) {
-        const a = v.key, max = Math.min(a.length, key.length);
-        if (after === v.vowelsAfter) {
-          let n = 0;
-          while (n < max && a[a.length - 1 - n] === key[key.length - 1 - n]) n++;
-          if (n > 1) v.score += 5 ** Math.min(n, 9);
-        }
-        if (before === v.vowelsBefore) {
-          let n = 0;
-          while (n < max && a[n] === key[n]) n++;
-          if (n > 2) v.score += 5 ** Math.min(n, 9);
-        }
-      }
-    }
-    return variants.reduce((a, b) => (b.score > a.score ? b : a)).p;
-  }
-
-  private shapeList?: Promise<{ key: string; before: number; after: number }[]>;
-
-  /** Stressed corpus words with the number of vowels on each side of the stress. */
-  private async shapes() {
-    const vowels = new Set<string>(), stressed = new Set<string>();
-    for (const [name, code] of this.codes) {
-      if (name[0] === "'") stressed.add(String.fromCharCode(code));
-      else if (PHONE_VOWELS.has(name)) vowels.add(String.fromCharCode(code));
-    }
-    const shapes = [];
-    for (const key of this.counts.keys()) {
-      if (!(shapes.length & 511) && shouldYield()) await yieldTurn();
-      let before = 0, after = 0, seen = false;
-      for (const c of key) {
-        if (stressed.has(c)) seen = true;
-        else if (vowels.has(c)) seen ? after++ : before++;
-      }
-      if (seen) shapes.push({ key, before, after });
-    }
-    return shapes;
+    const { phones, stress } = best!;
+    return this.spoken(phones.map((p, i) => i === stress ? p + "1" : p));
   }
 }
 
-/** Pronounces a phrase, applying voicing assimilation across word boundaries. */
+function destress(p: Pronunciation): void {
+  p.stress = -1;
+  for (const s of p.syllables ?? []) s.stressed = false;
+  for (let i = 0; i < p.phones.length; i++) p.phones[i] = p.phones[i] === "e" ? "i" : p.phones[i] === "o" ? "a" : p.phones[i];
+}
+
+/** Voicing assimilation from the end of the phrase, across word boundaries. */
+function assimilate(words: string[], out: Pronunciation[]): void {
+  let next = "pau";
+  for (let k = out.length - 1; k >= 0; k--) {
+    const { phones } = out[k], open = OPEN_ENDINGS.has(words[k]);
+    for (let i = phones.length - 1; i >= 0; i--) {
+      const phone = phones[i], final = i === phones.length - 1;
+      const voiced = NEUTRAL.has(next) || TO_VOICELESS[next] !== undefined, vowel = PHONE_VOWELS.has(next);
+      if (TO_VOICELESS[phone]) {
+        const devoice = final && !open ? !voiced || NEUTRAL.has(next) : !voiced && !vowel && next !== "pau";
+        if (devoice) phones[i] = TO_VOICELESS[phone];
+      } else if (TO_VOICED[phone]) {
+        if (final && open ? voiced || vowel : voiced && !NEUTRAL.has(next)) phones[i] = TO_VOICED[phone];
+      }
+      next = phones[i];
+    }
+  }
+}
+
+/** Pronunciation of the words of one phrase in context. */
 export async function pronouncePhrase(words: string[], vocabulary: Vocabulary): Promise<Pronunciation[]> {
   const out: Pronunciation[] = [];
-  for (const word of words) {
+  for (const [i, word] of words.entries()) {
     if (shouldYield()) await yieldTurn();
-    const p = await vocabulary.pronounce(word);
-    out.push({ phones: [...p.phones], stress: p.stress });
+    const { phones, stress, syllables } = await vocabulary.pronounce(word, readingMarks(word, words[i - 1], words[i + 1]), words[i - 1]);
+    out.push({ phones: [...phones], stress, syllables: syllables?.map(s => ({ ...s })) });
   }
-  for (let i = out.length - 2; i >= 0; i--) {
-    if (!(i & 511) && shouldYield()) await yieldTurn();
-    const { phones } = out[i], next = out[i + 1].phones;
-    const last = phones.length - 1;
-    if (PREPOSITIONS.has(words[i])) {
-      const written = CONS[words[i][words[i].length - 1]];
-      if (written) phones[last] = written;
-      if (words[i + 1][0] === "и" && words[i] !== "к" && next[0] === "i") next[0] = "y";
-    }
-    voice(phones, next[0]);
+  assimilate(words, out);
+  for (let i = 1; i < words.length; i++) {
+    const before = words[i - 1];
+    if (!CLITICS.has(before)) continue;
+    if (STRESSED_CLITICS[before]?.split(" ").includes(words[i])) {
+      destress(out[i]);
+      i++;
+    } else if (before === "на" && words[i] === "две" && words[i + 1] === "части") {
+      destress(out[i]);
+      i += 2;
+    } else destress(out[i - 1]);
   }
   return out;
 }

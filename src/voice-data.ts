@@ -5,13 +5,14 @@ import { brotliDecompress } from "node:zlib";
 import { openCorpus } from "./opus-corpus.ts";
 import { Vocabulary } from "./pronunciation.ts";
 import { loadLexicon, parseLexicon, type LexiconRule } from "./lexicon.ts";
+import { Frontend } from "./frontend.ts";
+import { DurationModel } from "./duration.ts";
+import { CorpusContext } from "./pitch-marks.ts";
 
 const decompress = promisify(brotliDecompress);
 
 /** block5: one record per unit. */
 const UNIT_REC = 36;
-const SPECTRUM_AT = 20;
-const SPECTRUM_DIM = 12;
 
 const VOWEL = new Set(["a", "ax", "o", "e", "eh", "i", "y", "u"]);
 export const isVowel = (p: string) => VOWEL.has(p);
@@ -22,6 +23,9 @@ export interface VoiceData {
   rate: number;
   lexicon: LexiconRule[];
   vocabulary: Vocabulary;
+  frontend: Frontend;
+  duration: DurationModel;
+  context: CorpusContext;
   phoneNames: string[];
   /** Diphone name -> unit ids. */
   diphones: Map<string, Uint32Array>;
@@ -41,29 +45,19 @@ export interface VoiceData {
   /** 1 when the syllable of L / of R is stressed. */
   stressL: Uint8Array;
   stressR: Uint8Array;
-  /** 1 when a word starts at R. */
-  boundary: Uint8Array;
-  /** Syllables from the phrase start / to the phrase end, 1-based. */
-  fromStart: Uint8Array;
-  toEnd: Uint8Array;
   /** 1 when the phrase closes a recorded utterance rather than stopping at an inner pause. */
   closing: Uint8Array;
-  records: Uint8Array;
-  /** Mean absolute spread of every spectral coefficient, for join distances. */
-  spread: Float64Array;
+  records: Buffer;
   corpus: (start: number, count: number) => Promise<Int16Array>;
 }
 
 export const contextL = (v: VoiceData, unit: number) => v.records[unit * UNIT_REC + 3];
 export const contextR = (v: VoiceData, unit: number) => v.records[unit * UNIT_REC + 6];
 
-/** Spectral distance between the signals at the starts of two units, about 1 for unrelated frames. */
-export function spectralDistance(v: VoiceData, a: number, b: number): number {
-  const pa = a * UNIT_REC + SPECTRUM_AT,
-    pb = b * UNIT_REC + SPECTRUM_AT;
-  let sum = 0;
-  for (let k = 0; k < SPECTRUM_DIM; k++) sum += Math.abs(v.records[pa + k] - v.records[pb + k]) / v.spread[k];
-  return sum / SPECTRUM_DIM;
+/** Full left phone in milliseconds, not the length of the diphone in samples. */
+export function recordedDuration(v: VoiceData, unit: number): number {
+  const offset = unit * UNIT_REC;
+  return v.records[offset] | (v.records[offset + 1] << 8);
 }
 
 type Diphone = { name: string; count: number; offset: number };
@@ -79,8 +73,8 @@ async function readIndex(path: string, file: Buffer) {
     at += size;
     return data;
   };
-  const [metadata, columns, syllables, durations, positions, periods, tails] = await Promise.all([
-    section(), section(), section(), section(), section(), section(), section(),
+  const [metadata, columns, syllables, durations, positions, periods, tails, pronunciations, frontend, duration, context] = await Promise.all([
+    section(), section(), section(), section(), section(), section(), section(), section(), section(), section(), section(),
   ]);
   const header: { samples: number; phonemes: string[]; diphones: Diphone[]; lexicon: string } = JSON.parse(metadata.toString());
   const records = Buffer.allocUnsafe(columns.length);
@@ -118,7 +112,7 @@ async function readIndex(path: string, file: Buffer) {
     nextSample = start[i] + length[i];
     if (length[i]) lists[cursor[records[p + 4] * 256 + records[p + 5]]++] = i;
   }
-  return { ...header, records, syllables, lists, start, length, period, tail };
+  return { ...header, records, syllables, lists, start, length, period, tail, pronunciations, frontend, duration, context };
 }
 
 let cached: VoiceData | undefined;
@@ -159,11 +153,15 @@ async function buildVoice(dataDir: string): Promise<VoiceData> {
     const bytes = await binary(name);
     return new Type(bytes.buffer, bytes.byteOffset, n);
   };
+  const frontend = new Frontend(archive?.frontend ?? await binary("frontend"));
   const v: VoiceData = {
     dir: dataDir,
     rate: 22050,
     lexicon: archive ? await parseLexicon(archive.lexicon) : await loadLexicon(join(dataDir, "prm_lexicon.txt")),
-    vocabulary: new Vocabulary(),
+    vocabulary: new Vocabulary((archive?.pronunciations ?? await binary("pronunciations")).toString(), frontend),
+    frontend,
+    duration: new DurationModel(archive?.duration ?? await binary("duration")),
+    context: new CorpusContext(archive?.context ?? await binary("context"), n),
     phoneNames,
     diphones: new Map(),
     valid: new Uint8Array(n),
@@ -175,12 +173,8 @@ async function buildVoice(dataDir: string): Promise<VoiceData> {
     tail: archive?.tail ?? await field("tail", Uint16Array),
     stressL: new Uint8Array(n),
     stressR: new Uint8Array(n),
-    boundary: new Uint8Array(n),
-    fromStart: new Uint8Array(n),
-    toEnd: new Uint8Array(n),
     closing: new Uint8Array(n),
     records,
-    spread: new Float64Array(SPECTRUM_DIM),
     corpus: openCorpus(dataDir, archive?.samples ?? await json("samples.json")),
   };
 
@@ -193,7 +187,6 @@ async function buildVoice(dataDir: string): Promise<VoiceData> {
   }
 
   await labelUnits(v, syllables, !!archive);
-  measureSpread(v);
   return v;
 }
 
@@ -234,13 +227,8 @@ async function labelUnits(v: VoiceData, syllables: Uint8Array, columns: boolean)
     const s = syl(i);
     const right = v.valid[i] && i + 1 < n ? i + 1 : i;
     const next = right === i ? s : syl(right);
-    const own = L === "pau" ? right : i;
     v.stressL[i] = syllables[columns ? i : s + 2];
     v.stressR[i] = syllables[columns ? right : next + 2];
-    v.boundary[i] = L === "pau" || R === "pau" || (next !== s && syllables[columns ? n + right : next + 4] === 1) ? 1 : 0;
-    const address = L === "pau" ? next : s;
-    v.fromStart[i] = syllables[columns ? 2 * n + own : address + 6];
-    v.toEnd[i] = syllables[columns ? 3 * n + own : address + 7];
 
     if (s !== previous && syllables[columns ? n + i : s + 4] <= 1) flush();
     previous = s;
@@ -258,19 +246,5 @@ async function labelUnits(v: VoiceData, syllables: Uint8Array, columns: boolean)
     if (!v.valid[i]) closing = 1;
     else if (R === "pau" && i + 1 < n && v.valid[i + 1]) closing = 0;
     v.closing[i] = closing;
-  }
-}
-
-function measureSpread(v: VoiceData): void {
-  const step = 97,
-    n = v.valid.length;
-  for (let k = 0; k < SPECTRUM_DIM; k++) {
-    let sum = 0,
-      count = 0;
-    for (let i = 0; i + step < n; i += step) {
-      sum += Math.abs(v.records[i * UNIT_REC + SPECTRUM_AT + k] - v.records[(i + step) * UNIT_REC + SPECTRUM_AT + k]);
-      count++;
-    }
-    v.spread[k] = sum / count;
   }
 }
