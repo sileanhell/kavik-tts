@@ -5,7 +5,9 @@ import { BLOCK, HEADER_BYTES, MAGIC, OPUS_FRAME, OPUS_RATE, PRE_SKIP, PREROLL, S
 
 const TAPS = 32;
 const CACHE_SIZE = 64;
-const MAX_BLOCK_BYTES = (PREROLL + BLOCK + 1) * (2 + 1275); // length + maximum single Opus frame
+// The stored preroll alone leaves audible clicks: long-term prediction needs about 16 packets to settle after a reset.
+const WARMUP = PREROLL + BLOCK;
+const MAX_READ_BYTES = (WARMUP + BLOCK + 1) * (2 + 1275); // length + maximum single Opus frame
 const OPUS_RESET_STATE = 4028;
 
 type DecodeBlock = (packets: Buffer, skip: number, count: number) => Int16Array;
@@ -89,14 +91,15 @@ export function openCorpus(dir: string, samples: number) {
     }
     const header = await pending;
     const entry = 4 + frame / BLOCK * 8;
-    const start = header.readUInt32LE(entry);
+    // Shards are encoded separately, so only a block inside one needs the packets before it.
+    const start = header.readUInt32LE(frame ? entry - 8 : entry);
     const end = header.readUInt32LE(entry + 4);
-    if (start < HEADER_BYTES || end <= start || end - start > MAX_BLOCK_BYTES) {
+    if (start < HEADER_BYTES || end <= start || end - start > MAX_READ_BYTES) {
       throw Error(`Invalid Opus block offset: ${path}`);
     }
     const packets = await readPackets(path, start, end - start);
     decode ??= makeDecoder();
-    return decode(packets, Math.min(frame, PREROLL), count);
+    return decode(packets, Math.min(frame, WARMUP), count);
   }
 
   return async (start: number, count: number) => {
