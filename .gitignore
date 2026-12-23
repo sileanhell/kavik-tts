@@ -1,0 +1,4 @@
+/node_modules/
+/dist/
+/kavik-tts-*.tgz
+/npm-debug.log*

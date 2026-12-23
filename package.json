@@ -1,0 +1,48 @@
+{
+  "name": "kavik-tts",
+  "version": "0.1.0",
+  "files": [
+    "dist/*.js",
+    "dist/*.d.ts",
+    "data/index.kvk",
+    "data/*.opusraw"
+  ],
+  "description": "Russian text-to-speech synthesis with Kavik",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "imports": {
+    "#test": {
+      "bun": "bun:test",
+      "default": "vitest"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "bun test ./tests/*.ts",
+    "test:node": "vitest run",
+    "prepack": "tsc"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sileanhell/kavik-tts.git"
+  },
+  "dependencies": {
+    "opusscript": "^0.1.1"
+  }
+}
